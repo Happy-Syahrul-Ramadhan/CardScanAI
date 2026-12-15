@@ -245,6 +245,11 @@ def _parse_json(text: str) -> dict:
 
 
 def extract_contact(groq: Groq, ocr_text: str) -> dict:
+    # Batasi teks input agar output JSON tetap di bawah limit token gratis (OTPM 1000)
+    ocr_text = (ocr_text or "").strip()
+    if len(ocr_text) > 3000:
+        ocr_text = ocr_text[:3000]
+
     resp = groq.chat.completions.create(
         model=GROQ_MODEL,
         messages=[
@@ -252,6 +257,7 @@ def extract_contact(groq: Groq, ocr_text: str) -> dict:
             {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
         ],
         temperature=0.0,
+        max_tokens=900,
         response_format={"type": "json_object"},
     )
     return _parse_json(resp.choices[0].message.content or "")
