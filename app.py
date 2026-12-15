@@ -1,0 +1,290 @@
+# -*- coding: utf-8 -*-
+"""
+Aplikasi Streamlit: Upload gambar -> OCR (Baidu Unlimited-OCR Space) -> Ekstrak kontak (Groq) -> CSV.
+
+Cara jalan (dari folder D:\projek OCR):
+    python -m streamlit run streamlit_app/app.py
+"""
+
+import io
+import os
+import re
+import sys
+import tempfile
+import time
+
+import pandas as pd
+import streamlit as st
+
+# Pastikan import dari project root bisa diakses (untuk reuse helper kalau perlu)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from gradio_client import Client, handle_file
+from groq import Groq
+
+# ---------------------------------------------------------------
+# KONFIGURASI
+# ---------------------------------------------------------------
+SPACE_URL   = "baidu/Unlimited-OCR"
+GROQ_MODEL  = "qwen/qwen3.8-27b"
+
+MODE   = "gundam"
+PROMPT = "document parsing."
+
+HEADERS = ["sumber", "perusahaan", "pic", "role pic", "Job title", "email", "telpon kantor", "no wa"]
+
+SYSTEM_PROMPT = """Kamu adalah asisten ekstraksi data kontak bisnis yang sangat teliti.
+Kamu menerima teks hasil OCR dari sebuah kartu nama, signature email, atau profil perusahaan.
+Tugasmu adalah mengelompokkan informasi ke dalam field JSON berikut:
+
+- "perusahaan": nama perusahaan/organisasi.
+- "pic": nama lengkap orang (Person In Charge / kontak).
+- "role_pic": divisi/departemen tempat pic bekerja, AMBIL PERSIS apa yang tertulis di kartu (mis. "IT", "Sales", "Marketing", "Finance", "HR", "Operations", dsb). JANGAN dikategorikan ulang. Jika tidak tertulis, isi "".
+- "job_title": jabatan lengkap persis seperti tertulis (mis. "Sales Manager", "CEO", "IT Support", "Marketing Executive").
+- "email": alamat email. Jika lebih dari satu, gabungkan dengan "; ".
+- "telpon_kantor": nomor telepon kantor/landline (bukan WhatsApp).
+- "no_wa": nomor WhatsApp (biasanya nomor HP/mobile).
+
+ATURAN PENTING:
+1. Jika suatu field tidak ditemukan, isi dengan string kosong "".
+2. JANGAN mengarang data. Hanya ambil dari teks yang diberikan.
+3. Untuk membedakan "telpon_kantor" vs "no_wa":
+   - nomor yang jelas HP/mobile (umumnya 10-14 digit, sering berawalan 08/62/+62 atau +65) -> "no_wa".
+   - nomor kantor/landline (berawalan kode area, atau tertulis "Telp/Telp kantor/Phone") -> "telpon_kantor".
+   - Jika hanya ada satu nomor dan tidak bisa dipastikan jenisnya, masukkan ke "telpon_kantor" dan kosongkan "no_wa".
+   - Jangan menaruh nomor yang sama di kedua field sekaligus kecuali teks memang menuliskan keduanya.
+4. Normalisasi nomor: buang spasi, tanda hubung (-), dan tanda kurung, pertahankan awalan + jika ada.
+5. Keluaran WAJIB berupa objek JSON valid dengan persis key-key di atas, tanpa teks tambahan.
+"""
+
+USER_PROMPT_TMPL = """Berikut teks hasil OCR. Ekstrak dan kembalikan JSON sesuai instruksi.
+
+Teks OCR:
+---
+{text}
+---
+
+Kembalikan HANYA JSON (tanpa markdown, tanpa komentar)."""
+
+
+# ---------------------------------------------------------------
+# Helpers (OCR + Groq)
+# ---------------------------------------------------------------
+
+def _secret(name: str) -> str:
+    """Baca kredensial: st.secrets (Streamlit Cloud) -> env var -> login HF tersimpan (khusus HF_TOKEN)."""
+    # 1) Streamlit Cloud secrets
+    try:
+        val = st.secrets.get(name)
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+
+    # 2) environment variable
+    val = os.environ.get(name)
+    if val:
+        return val.strip()
+
+    # 3) khusus HF_TOKEN: token tersimpan dari `hf auth login`
+    if name == "HF_TOKEN":
+        try:
+            from huggingface_hub import get_token
+            val = get_token()
+            if val:
+                return val
+        except Exception:
+            pass
+
+    return ""
+
+
+@st.cache_resource(show_spinner=False)
+def get_ocr_client():
+    tok = _secret("HF_TOKEN") or _secret("HUGGING_FACE_HUB_TOKEN")
+    return Client(SPACE_URL, token=tok or None, verbose=False)
+
+
+@st.cache_resource(show_spinner=False)
+def get_groq_client():
+    key = _secret("GROQ_API_KEY")
+    if not key:
+        st.error("GROQ_API_KEY tidak ditemukan. Tambahkan di Secrets Streamlit Cloud (atau set env var lokal).")
+        st.stop()
+    return Groq(api_key=key)
+
+
+def run_ocr(image_bytes: bytes, filename: str) -> str:
+    client = get_ocr_client()
+
+    # simpan sementara ke file agar bisa dikirim via handle_file
+    suffix = os.path.splitext(filename)[1] or ".png"
+    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    tmp.write(image_bytes)
+    tmp.close()
+
+    try:
+        job = client.submit(handle_file(tmp.name), MODE, PROMPT, api_name="/run_ocr")
+        full = ""
+        while not job.done():
+            for item in job.outputs():
+                if isinstance(item, dict) and "text" in item:
+                    full = item["text"]
+            time.sleep(0.3)
+        for item in job.outputs():
+            if isinstance(item, dict) and "text" in item:
+                full = item["text"]
+        if not full:
+            raise RuntimeError("OCR menghasilkan teks kosong.")
+        return full.strip()
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
+def _parse_json(text: str) -> dict:
+    if not text:
+        return {}
+    text = text.strip()
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    if m:
+        text = m.group(0)
+    try:
+        import json
+        return json.loads(text)
+    except Exception:
+        return {}
+
+
+def extract_contact(groq: Groq, ocr_text: str) -> dict:
+    resp = groq.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
+        ],
+        temperature=0.0,
+        response_format={"type": "json_object"},
+    )
+    return _parse_json(resp.choices[0].message.content or "")
+
+
+def to_csv_bytes(rows: list[dict]) -> bytes:
+    df = pd.DataFrame(rows, columns=HEADERS)
+    buf = io.BytesIO()
+    df.to_csv(buf, index=False, encoding="utf-8-sig")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------
+
+st.set_page_config(page_title="Kartu Nama OCR + Kontak", layout="wide")
+st.title("🖼️ Kartu Nama → OCR → Data Kontak (CSV)")
+st.caption("Upload gambar kartu nama, hasilnya diekstrak jadi tabel dan bisa diunduh sebagai CSV.")
+
+with st.sidebar:
+    st.header("⚙️ Pengaturan")
+    st.write("**OCR**: baidu/Unlimited-OCR (Space HF)")
+    st.write(f"**Model Groq**: `{GROQ_MODEL}`")
+    mode = st.selectbox("Mode OCR", ["gundam", "base"], index=0)
+    with st.expander("Prasyarat (Secrets)"):
+        st.markdown(
+            "Di **Streamlit Cloud** → Settings → Secrets, isi:\n\n"
+            "```toml\n"
+            "GROQ_API_KEY = \"gsk_...\"\n"
+            "HF_TOKEN = \"hf_...\"\n"
+            "```\n\n"
+            "Untuk jalan **lokal**, salin file `.streamlit/secrets.toml` dan isi nilainya."
+        )
+
+    st.divider()
+    st.markdown("**Alur**: upload → OCR → Groq → CSV")
+
+# Global mode override (cara paling mudah, lewat module-level global)
+globals()["MODE"] = mode
+
+uploaded = st.file_uploader(
+    "Upload gambar kartu nama (bisa banyak)",
+    type=["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"],
+    accept_multiple_files=True,
+)
+
+if uploaded:
+    st.info(f"{len(uploaded)} file dipilih. Klik tombol di bawah untuk mulai.")
+
+if st.button("🚀 Proses Semua", type="primary", disabled=not uploaded):
+    groq = get_groq_client()
+    rows = []
+    progress = st.progress(0.0)
+    status = st.empty()
+
+    for i, f in enumerate(uploaded):
+        name = f.name
+        status.write(f"**[{i+1}/{len(uploaded)}]** OCR: {name} ...")
+        try:
+            ocr_text = run_ocr(f.read(), name)
+        except Exception as e:
+            st.error(f"OCR gagal untuk {name}: {e}")
+            continue
+
+        status.write(f"**[{i+1}/{len(uploaded)}]** Ekstrak kontak: {name} ...")
+        try:
+            data = extract_contact(groq, ocr_text)
+        except Exception as e:
+            st.error(f"Ekstrak Groq gagal untuk {name}: {e}")
+            data = {}
+
+        row = {
+            "sumber": name,
+            "perusahaan": str(data.get("perusahaan", "")).strip(),
+            "pic": str(data.get("pic", "")).strip(),
+            "role pic": str(data.get("role_pic", "")).strip(),
+            "Job title": str(data.get("job_title", "")).strip(),
+            "email": str(data.get("email", "")).strip(),
+            "telpon kantor": str(data.get("telpon_kantor", "")).strip(),
+            "no wa": str(data.get("no_wa", "")).strip(),
+        }
+        rows.append(row)
+        progress.progress((i + 1) / len(uploaded))
+
+    progress.progress(1.0)
+    status.write("Selesai ✅")
+
+    st.session_state["rows"] = rows
+
+# Tampilkan hasil jika sudah ada di session
+if "rows" in st.session_state and st.session_state["rows"]:
+    rows = st.session_state["rows"]
+    st.subheader("📋 Hasil Ekstraksi")
+    st.dataframe(pd.DataFrame(rows, columns=HEADERS), use_container_width=True)
+
+    csv_bytes = to_csv_bytes(rows)
+    st.download_button(
+        "⬇️ Download CSV (final data)",
+        data=csv_bytes,
+        file_name="final data.csv",
+        mime="text/csv",
+    )
+
+    # Editor manual sederhana
+    with st.expander("✏️ Edit hasil sebelum download"):
+        edited = st.data_editor(
+            pd.DataFrame(rows, columns=HEADERS),
+            num_rows="dynamic",
+            use_container_width=True,
+            key="editor",
+        )
+        if st.button("Gunakan hasil edit untuk download"):
+            csv_bytes2 = to_csv_bytes(edited.to_dict(orient="records"))
+            st.download_button(
+                "⬇️ Download CSV (hasil edit)",
+                data=csv_bytes2,
+                file_name="final data (edited).csv",
+                mime="text/csv",
+            )

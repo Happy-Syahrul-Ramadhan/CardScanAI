@@ -1,0 +1,5 @@
+streamlit>=1.36
+gradio_client>=1.0
+groq>=0.9
+huggingface_hub>=0.24
+pandas>=2.0
