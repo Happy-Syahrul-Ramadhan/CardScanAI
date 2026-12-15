@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Aplikasi Streamlit: Upload gambar -> OCR (Baidu Unlimited-OCR Space) -> Ekstrak kontak (Groq) -> CSV.
+Aplikasi Streamlit: Upload gambar -> OCR -> Ekstrak kontak (Groq) -> CSV.
+
+Backend OCR default: RapidOCR (lokal, CPU, tanpa kuota).
+Opsional: switch ke Space baidu/Unlimited-OCR (butuh HF_TOKEN + ZeroGPU).
 
 Cara jalan (dari folder D:/projek OCR):
     python -m streamlit run streamlit_app/app.py
@@ -21,7 +24,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from gradio_client import Client, handle_file
 from groq import Groq
 
 # ---------------------------------------------------------------
@@ -30,8 +32,9 @@ from groq import Groq
 SPACE_URL   = "baidu/Unlimited-OCR"
 GROQ_MODEL  = "qwen/qwen3.8-27b"
 
-MODE   = "gundam"
-PROMPT = "document parsing."
+OCR_BACKEND = "rapid"           # "rapid" (lokal, default) atau "space" (HF ZeroGPU)
+MODE   = "gundam"               # hanya dipakai saat backend "space"
+PROMPT = "document parsing."    # hanya dipakai saat backend "space"
 
 HEADERS = ["sumber", "perusahaan", "pic", "role pic", "Job title", "email", "telpon kantor", "no wa"]
 
@@ -149,7 +152,16 @@ def _secret(name: str) -> str:
 
 
 @st.cache_resource(show_spinner=False)
+def get_rapid_ocr():
+    """RapidOCR (lokal, CPU) — di-cache agar model tidak dimuat ulang."""
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+@st.cache_resource(show_spinner=False)
 def get_ocr_client():
+    """Client Space HF (hanya dipakai jika backend = 'space')."""
+    from gradio_client import Client
     tok = _secret("HF_TOKEN") or _secret("HUGGING_FACE_HUB_TOKEN")
     return Client(SPACE_URL, token=tok or None, verbose=False)
 
@@ -163,34 +175,60 @@ def get_groq_client():
     return Groq(api_key=key)
 
 
-def run_ocr(image_bytes: bytes, filename: str) -> str:
-    client = get_ocr_client()
+def _rapid_to_text(ocr, image_bytes: bytes) -> str:
+    """OCR gambar memakai RapidOCR, gabungkan jadi teks (urutan atas-bawah)."""
+    import cv2
+    import numpy as np
 
-    # simpan sementara ke file agar bisa dikirim via handle_file
-    suffix = os.path.splitext(filename)[1] or ".png"
-    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-    tmp.write(image_bytes)
-    tmp.close()
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("Gambar tidak bisa dibaca oleh OpenCV.")
 
-    try:
-        job = client.submit(handle_file(tmp.name), MODE, PROMPT, api_name="/run_ocr")
-        full = ""
-        while not job.done():
+    result, _elapse = ocr(img)
+    if not result:
+        return ""
+
+    lines = []
+    for box, text, _conf in result:
+        y = min(p[1] for p in box)
+        lines.append((y, str(text).strip()))
+
+    lines.sort(key=lambda x: x[0])
+    return "\n".join(t for _, t in lines if t).strip()
+
+
+def run_ocr(image_bytes: bytes, filename: str, backend: str = OCR_BACKEND) -> str:
+    """Dispatch ke backend OCR yang dipilih."""
+    if backend == "space":
+        from gradio_client import handle_file
+        client = get_ocr_client()
+        suffix = os.path.splitext(filename)[1] or ".png"
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        tmp.write(image_bytes)
+        tmp.close()
+        try:
+            job = client.submit(handle_file(tmp.name), MODE, PROMPT, api_name="/run_ocr")
+            full = ""
+            while not job.done():
+                for item in job.outputs():
+                    if isinstance(item, dict) and "text" in item:
+                        full = item["text"]
+                time.sleep(0.3)
             for item in job.outputs():
                 if isinstance(item, dict) and "text" in item:
                     full = item["text"]
-            time.sleep(0.3)
-        for item in job.outputs():
-            if isinstance(item, dict) and "text" in item:
-                full = item["text"]
-        if not full:
-            raise RuntimeError("OCR menghasilkan teks kosong.")
-        return full.strip()
-    finally:
-        try:
-            os.unlink(tmp.name)
-        except OSError:
-            pass
+            if not full:
+                raise RuntimeError("OCR menghasilkan teks kosong (cek kuota ZeroGPU HF).")
+            return full.strip()
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    else:
+        ocr = get_rapid_ocr()
+        return _rapid_to_text(ocr, image_bytes)
 
 
 def _parse_json(text: str) -> dict:
@@ -237,23 +275,36 @@ st.caption("Upload gambar kartu nama, hasilnya diekstrak jadi tabel dan bisa diu
 
 with st.sidebar:
     st.header("⚙️ Pengaturan")
-    st.write("**OCR**: baidu/Unlimited-OCR (Space HF)")
+
+    backend = st.selectbox(
+        "Backend OCR",
+        ["rapid", "space"],
+        index=0,
+        format_func=lambda b: "RapidOCR (lokal, CPU)" if b == "rapid" else "baidu/Unlimited-OCR (HF Space)",
+    )
+
+    mode = "gundam"
+    if backend == "space":
+        mode = st.selectbox("Mode OCR", ["gundam", "base"], index=0)
+
     st.write(f"**Model Groq**: `{GROQ_MODEL}`")
-    mode = st.selectbox("Mode OCR", ["gundam", "base"], index=0)
+
     with st.expander("Prasyarat (Secrets)"):
         st.markdown(
-            "Di **Streamlit Cloud** → Settings → Secrets, isi:\n\n"
+            "- `GROQ_API_KEY` → wajib (ekstraksi kontak).\n"
+            "- `HF_TOKEN` → hanya jika backend = HF Space.\n\n"
+            "Di **Streamlit Cloud** → Settings → Secrets:\n"
             "```toml\n"
             "GROQ_API_KEY = \"gsk_...\"\n"
             "HF_TOKEN = \"hf_...\"\n"
             "```\n\n"
-            "Untuk jalan **lokal**, salin file `.streamlit/secrets.toml` dan isi nilainya."
+            "Untuk jalan **lokal**, isi file `.streamlit/secrets.toml`."
         )
 
     st.divider()
     st.markdown("**Alur**: upload → OCR → Groq → CSV")
 
-# Global mode override (cara paling mudah, lewat module-level global)
+# Global override
 globals()["MODE"] = mode
 
 uploaded = st.file_uploader(
@@ -273,9 +324,9 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not uploaded):
 
     for i, f in enumerate(uploaded):
         name = f.name
-        status.write(f"**[{i+1}/{len(uploaded)}]** OCR: {name} ...")
+        status.write(f"**[{i+1}/{len(uploaded)}]** OCR ({backend}): {name} ...")
         try:
-            ocr_text = run_ocr(f.read(), name)
+            ocr_text = run_ocr(f.read(), name, backend=backend)
         except Exception as e:
             st.error(f"OCR gagal untuk {name}: {e}")
             continue
