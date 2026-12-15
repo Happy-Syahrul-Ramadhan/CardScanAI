@@ -73,8 +73,46 @@ Kembalikan HANYA JSON (tanpa markdown, tanpa komentar)."""
 # Helpers (OCR + Groq)
 # ---------------------------------------------------------------
 
+def _load_local_secrets_file() -> dict:
+    """Baca .streamlit/secrets.toml langsung dari lokasi project (tidak peduli CWD)."""
+    candidates = [
+        os.path.join(ROOT, ".streamlit", "secrets.toml"),
+        os.path.join(ROOT, "secrets.toml"),
+    ]
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+
+        # 1) pakai tomllib (stdlib, Python 3.11+)
+        try:
+            import tomllib
+            return tomllib.loads(content)
+        except Exception:
+            pass
+
+        # 2) fallback: parse sederhana KEY = "value"
+        out = {}
+        for line in content.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                out[key] = val
+        return out
+
+    return {}
+
+
 def _secret(name: str) -> str:
-    """Baca kredensial: st.secrets (Streamlit Cloud) -> env var -> login HF tersimpan (khusus HF_TOKEN)."""
+    """Baca kredensial: st.secrets (Cloud) -> secrets.toml lokal -> env var -> login HF (HF_TOKEN)."""
     # 1) Streamlit Cloud secrets
     try:
         val = st.secrets.get(name)
@@ -83,12 +121,21 @@ def _secret(name: str) -> str:
     except Exception:
         pass
 
-    # 2) environment variable
+    # 2) file .streamlit/secrets.toml lokal (relatif thd app.py, apa pun CWD)
+    try:
+        local = _load_local_secrets_file()
+        val = local.get(name)
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+
+    # 3) environment variable
     val = os.environ.get(name)
     if val:
         return val.strip()
 
-    # 3) khusus HF_TOKEN: token tersimpan dari `hf auth login`
+    # 4) khusus HF_TOKEN: token tersimpan dari `hf auth login`
     if name == "HF_TOKEN":
         try:
             from huggingface_hub import get_token
