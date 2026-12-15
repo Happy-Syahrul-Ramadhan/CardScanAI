@@ -265,6 +265,40 @@ def to_csv_bytes(rows: list[dict]) -> bytes:
 
 
 # ---------------------------------------------------------------
+# Persistensi (supaya data tidak hilang saat refresh)
+# ---------------------------------------------------------------
+APP_DIR   = os.path.dirname(os.path.abspath(__file__))
+DATA_FILE = os.path.join(APP_DIR, "saved_data.csv")
+
+
+def load_saved_rows() -> list[dict]:
+    """Baca data tersimpan dari saved_data.csv (jika ada)."""
+    if not os.path.exists(DATA_FILE):
+        return []
+    try:
+        df = pd.read_csv(DATA_FILE, encoding="utf-8-sig")
+        # pastikan kolom sesuai HEADERS
+        df = df.reindex(columns=HEADERS)
+        return df.fillna("").to_dict(orient="records")
+    except Exception:
+        return []
+
+
+def save_rows(rows: list[dict]) -> None:
+    """Tulis rows ke saved_data.csv."""
+    df = pd.DataFrame(rows, columns=HEADERS)
+    df.to_csv(DATA_FILE, index=False, encoding="utf-8-sig")
+
+
+def merge_rows(existing: list[dict], new_rows: list[dict]) -> list[dict]:
+    """Gabung baris berdasarkan 'sumber' (hindari duplikat, perbarui yang lama)."""
+    by_sumber = {r.get("sumber", ""): r for r in existing}
+    for r in new_rows:
+        by_sumber[r.get("sumber", "")] = r
+    return list(by_sumber.values())
+
+
+# ---------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------
 
@@ -306,31 +340,54 @@ with st.sidebar:
 # Global override
 globals()["MODE"] = mode
 
-uploaded = st.file_uploader(
-    "Upload gambar kartu nama (bisa banyak)",
-    type=["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"],
-    accept_multiple_files=True,
-)
+# Muat data yang sudah tersimpan (supaya tidak hilang saat refresh)
+saved_rows = load_saved_rows()
 
+tab_upload, tab_cam = st.tabs(["📁 Upload Gambar", "📷 Ambil Foto"])
+
+# --- Tab 1: Upload gambar ---
+with tab_upload:
+    uploaded = st.file_uploader(
+        "Upload gambar kartu nama (bisa banyak)",
+        type=["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"],
+        accept_multiple_files=True,
+    )
+
+# --- Tab 2: Ambil foto ---
+with tab_cam:
+    camera_shot = st.camera_input("Ambil foto kartu nama")
+
+# Gabungkan input: foto kamera dianggap 1 file tambahan
+files_to_process = []
 if uploaded:
-    st.info(f"{len(uploaded)} file dipilih. Klik tombol di bawah untuk mulai.")
+    files_to_process.extend(uploaded)
+if camera_shot is not None:
+    files_to_process.append(camera_shot)
 
-if st.button("🚀 Proses Semua", type="primary", disabled=not uploaded):
+if files_to_process:
+    st.info(f"{len(files_to_process)} file siap diproses. Klik tombol di bawah untuk mulai.")
+
+if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process):
     groq = get_groq_client()
-    rows = []
+    new_rows = []
     progress = st.progress(0.0)
     status = st.empty()
 
-    for i, f in enumerate(uploaded):
-        name = f.name
-        status.write(f"**[{i+1}/{len(uploaded)}]** OCR ({backend}): {name} ...")
+    total = len(files_to_process)
+    for i, f in enumerate(files_to_process):
+        # nama file: untuk foto kamera pakai nama khusus
+        name = getattr(f, "name", "kamera.png") or "kamera.png"
+        if name == "kamera.png" and f is camera_shot:
+            name = f"kamera_{time.strftime('%Y%m%d_%H%M%S')}.png"
+
+        status.write(f"**[{i+1}/{total}]** OCR ({backend}): {name} ...")
         try:
             ocr_text = run_ocr(f.read(), name, backend=backend)
         except Exception as e:
             st.error(f"OCR gagal untuk {name}: {e}")
             continue
 
-        status.write(f"**[{i+1}/{len(uploaded)}]** Ekstrak kontak: {name} ...")
+        status.write(f"**[{i+1}/{total}]** Ekstrak kontak: {name} ...")
         try:
             data = extract_contact(groq, ocr_text)
         except Exception as e:
@@ -346,17 +403,24 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not uploaded):
             "telpon kantor": str(data.get("telpon_kantor", "")).strip(),
             "no wa": str(data.get("no_wa", "")).strip(),
         }
-        rows.append(row)
-        progress.progress((i + 1) / len(uploaded))
+        new_rows.append(row)
+        progress.progress((i + 1) / total)
 
     progress.progress(1.0)
     status.write("Selesai ✅")
 
-    st.session_state["rows"] = rows
+    # Gabung dengan data tersimpan (hindari duplikat) lalu simpan permanen
+    merged = merge_rows(saved_rows, new_rows)
+    save_rows(merged)
+    st.session_state["rows"] = merged
+    st.success(f"Tersimpan {len(new_rows)} baris baru (total {len(merged)} baris).")
 
-# Tampilkan hasil jika sudah ada di session
-if "rows" in st.session_state and st.session_state["rows"]:
-    rows = st.session_state["rows"]
+# Tampilkan hasil: prioritaskan session, kalau tidak ada ambil dari file tersimpan
+rows = st.session_state.get("rows")
+if not rows:
+    rows = saved_rows
+
+if rows:
     st.subheader("📋 Hasil Ekstraksi")
     st.dataframe(pd.DataFrame(rows, columns=HEADERS), use_container_width=True)
 
@@ -367,6 +431,14 @@ if "rows" in st.session_state and st.session_state["rows"]:
         file_name="final data.csv",
         mime="text/csv",
     )
+
+    if st.button("🗑️ Hapus semua data tersimpan"):
+        try:
+            os.remove(DATA_FILE)
+        except OSError:
+            pass
+        st.session_state["rows"] = []
+        st.rerun()
 
     # Editor manual sederhana
     with st.expander("✏️ Edit hasil sebelum download"):
