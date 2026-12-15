@@ -1,35 +1,96 @@
-# Streamlit App — Kartu Nama OCR + Ekstrak Kontak
+# CardScanAI
 
-Aplikasi web untuk: **upload gambar kartu nama → OCR → ekstrak data kontak (Groq) → CSV**.
+> Ubah kartu nama jadi data kontak terstruktur dalam hitungan detik.
 
-## Cara menjalankan
+Aplikasi web (Streamlit) untuk **upload gambar kartu nama → OCR → ekstrak data kontak (Groq LLM) → CSV**. Ideal untuk tim sales/marketing yang ingin mengubah tumpukan kartu nama menjadi database prospek siap pakai.
 
-1. Set environment variable dulu (PowerShell):
+## Alur Kerja
 
-```powershell
-$env:GROQ_API_KEY = "gsk_xxxx"
-# HF token sudah tersimpan via `hf auth login`; kalau belum:
-$env:HF_TOKEN = "hf_xxxx"
 ```
-
-2. Jalankan dari folder project:
-
-```powershell
-cd "D:\projek OCR"
-python -m streamlit run streamlit_app/app.py
+🖼️ Upload gambar → 🔍 OCR (Baidu Unlimited-OCR) → 🧠 Ekstrak kontak (Groq) → 📋 CSV
 ```
-
-Aplikasi akan terbuka otomatis di browser (biasanya `http://localhost:8501`).
 
 ## Fitur
 
-- Upload banyak gambar sekaligus (png/jpg/jpeg/bmp/webp/tif).
-- Pilih mode OCR (`gundam` / `base`).
-- Hasil ditampilkan dalam tabel dan bisa **diedit langsung**.
-- Download hasil sebagai **CSV** (encoding UTF-8, siap dibuka di Excel).
+- 📥 Upload banyak gambar sekaligus (PNG, JPG, JPEG, BMP, WEBP, TIFF)
+- 🎚️ Pilih mode OCR: `gundam` (preset crop) atau `base`
+- 🤖 Klasifikasi data kontak otomatis dengan LLM (memahami konteks posisi acak hasil OCR)
+- ✏️ Edit hasil langsung di tabel sebelum export
+- ⬇️ Download hasil sebagai **CSV** (UTF-8, siap dibuka di Excel)
+
+## Kolom Hasil
+
+| Kolom | Keterangan |
+|---|---|
+| `sumber` | Nama file asal |
+| `perusahaan` | Nama perusahaan |
+| `pic` | Nama kontak (Person In Charge) |
+| `role pic` | Divisi/departemen (apa adanya dari kartu) |
+| `Job title` | Jabatan lengkap |
+| `email` | Alamat email |
+| `telpon kantor` | Nomor telepon kantor/landline |
+| `no wa` | Nomor WhatsApp/HP |
+
+## Teknologi
+
+| Komponen | Layanan |
+|---|---|
+| OCR | [baidu/Unlimited-OCR](https://huggingface.co/baidu/Unlimited-OCR) (Space Hugging Face, ZeroGPU) |
+| Ekstraksi | [Groq](https://groq.com) — model `qwen/qwen3.8-27b` |
+| UI | [Streamlit](https://streamlit.io) |
+
+## Cara Menjalankan (Lokal)
+
+### 1. Clone repo
+
+```bash
+git clone https://github.com/Happy-Syahrul-Ramadhan/CardScanAI.git
+cd CardScanAI
+```
+
+### 2. Install dependensi
+
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Set kredensial
+
+Buat file `.streamlit/secrets.toml` di root repo:
+
+```toml
+GROQ_API_KEY = "gsk_xxxx"
+HF_TOKEN = "hf_xxxx"
+```
+
+> - `GROQ_API_KEY`: dari https://console.groq.com → API Keys
+> - `HF_TOKEN`: dari https://huggingface.co/settings/tokens (untuk kuota ZeroGPU lebih longgar)
+
+### 4. Jalankan
+
+```bash
+streamlit run app.py
+```
+
+Aplikasi terbuka di `http://localhost:8501`.
+
+## Deploy ke Streamlit Cloud
+
+1. Push repo ini ke GitHub.
+2. Buka [share.streamlit.io](https://share.streamlit.io) → **New app**.
+3. Pilih repo ini, branch `main`, main file `app.py`.
+4. **Settings → Secrets**, isi:
+
+```toml
+GROQ_API_KEY = "gsk_xxxx"
+HF_TOKEN = "hf_xxxx"
+```
+
+5. Save & restart. Selesai.
+
+> ⚠️ Jangan commit kredensial ke repository. Gunakan fitur **Secrets** di Streamlit Cloud.
 
 ## Catatan
 
-- OCR memakai Space HF `baidu/Unlimited-OCR` (ZeroGPU) — butuh login HF untuk kuota lebih longgar.
-- Ekstraksi memakai Groq model `qwen/qwen3.8-27b`.
-- Kolom hasil: `sumber, perusahaan, pic, role pic, Job title, email, telpon kantor, no wa`.
+- OCR menggunakan Space publik `baidu/Unlimited-OCR` (ZeroGPU) — kuota gratis terbatas. Tambahkan `HF_TOKEN` agar kuota memakai akun sendiri.
+- Model Groq bisa diganti di variabel `GROQ_MODEL` pada `app.py`.

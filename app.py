@@ -2,7 +2,7 @@
 """
 Aplikasi Streamlit: Upload gambar -> OCR (Baidu Unlimited-OCR Space) -> Ekstrak kontak (Groq) -> CSV.
 
-Cara jalan (dari folder D:\projek OCR):
+Cara jalan (dari folder D:/projek OCR):
     python -m streamlit run streamlit_app/app.py
 """
 
