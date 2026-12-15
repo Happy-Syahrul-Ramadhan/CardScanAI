@@ -36,7 +36,7 @@ OCR_BACKEND = "rapid"           # "rapid" (lokal, default) atau "space" (HF Zero
 MODE   = "gundam"               # hanya dipakai saat backend "space"
 PROMPT = "document parsing."    # hanya dipakai saat backend "space"
 
-HEADERS = ["sumber", "perusahaan", "pic", "role pic", "Job title", "email", "telpon kantor", "no wa"]
+HEADERS = ["sumber", "perusahaan", "pic", "Job title", "email", "telpon kantor", "no wa"]
 
 SYSTEM_PROMPT = """Kamu adalah asisten ekstraksi data kontak bisnis yang sangat teliti.
 Kamu menerima teks hasil OCR dari sebuah kartu nama, signature email, atau profil perusahaan.
@@ -44,8 +44,7 @@ Tugasmu adalah mengelompokkan informasi ke dalam field JSON berikut:
 
 - "perusahaan": nama perusahaan/organisasi.
 - "pic": nama lengkap orang (Person In Charge / kontak).
-- "role_pic": divisi/departemen tempat pic bekerja, AMBIL PERSIS apa yang tertulis di kartu (mis. "IT", "Sales", "Marketing", "Finance", "HR", "Operations", dsb). JANGAN dikategorikan ulang. Jika tidak tertulis, isi "".
-- "job_title": jabatan lengkap persis seperti tertulis (mis. "Sales Manager", "CEO", "IT Support", "Marketing Executive").
+- "job_title": jabatan/divisi/departemen lengkap persis seperti tertulis (mis. "Sales Manager", "CEO", "IT Support", "Marketing Executive", "Finance", "IT", "Marketing"). Ambil apa adanya dari kartu, JANGAN dikategorikan ulang. Jika tidak tertulis, isi "".
 - "email": alamat email. Jika lebih dari satu, gabungkan dengan "; ".
 - "telpon_kantor": nomor telepon kantor/landline (bukan WhatsApp).
 - "no_wa": nomor WhatsApp (biasanya nomor HP/mobile).
@@ -342,7 +341,6 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not uploaded):
             "sumber": name,
             "perusahaan": str(data.get("perusahaan", "")).strip(),
             "pic": str(data.get("pic", "")).strip(),
-            "role pic": str(data.get("role_pic", "")).strip(),
             "Job title": str(data.get("job_title", "")).strip(),
             "email": str(data.get("email", "")).strip(),
             "telpon kantor": str(data.get("telpon_kantor", "")).strip(),

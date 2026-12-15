@@ -25,8 +25,7 @@ Aplikasi web (Streamlit) untuk **upload gambar kartu nama → OCR → ekstrak da
 | `sumber` | Nama file asal |
 | `perusahaan` | Nama perusahaan |
 | `pic` | Nama kontak (Person In Charge) |
-| `role pic` | Divisi/departemen (apa adanya dari kartu) |
-| `Job title` | Jabatan lengkap |
+| `Job title` | Jabatan/divisi/departemen lengkap |
 | `email` | Alamat email |
 | `telpon kantor` | Nomor telepon kantor/landline |
 | `no wa` | Nomor WhatsApp/HP |
@@ -35,7 +34,7 @@ Aplikasi web (Streamlit) untuk **upload gambar kartu nama → OCR → ekstrak da
 
 | Komponen | Layanan |
 |---|---|
-| OCR | [baidu/Unlimited-OCR](https://huggingface.co/baidu/Unlimited-OCR) (Space Hugging Face, ZeroGPU) |
+| OCR | RapidOCR (lokal, CPU) — opsional: [baidu/Unlimited-OCR](https://huggingface.co/baidu/Unlimited-OCR) (Space HF) |
 | Ekstraksi | [Groq](https://groq.com) — model `qwen/qwen3.8-27b` |
 | UI | [Streamlit](https://streamlit.io) |
 
