@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Aplikasi Streamlit: Upload gambar -> OCR -> Ekstrak kontak (Groq) -> CSV.
+Aplikasi Streamlit: Upload gambar -> OCR -> Ekstrak kontak (DeepSeek via AtmoRouter) -> CSV.
 
 Backend OCR default: RapidOCR (lokal, CPU, tanpa kuota).
 Opsional: switch ke Space baidu/Unlimited-OCR (butuh HF_TOKEN + ZeroGPU).
@@ -16,6 +16,12 @@ import sys
 import tempfile
 import time
 
+# IMPORTANT: onnxruntime harus dimuat SEBELUM pandas.
+# Di Windows, pandas dan numpy membawa DLL msvcp140 versi berbeda; kalau
+# pandas termuat duluan, onnxruntime_pybind11_state gagal inisialisasi
+# ("DLL load failed ... initialization routine failed").
+import onnxruntime  # noqa: F401  (dipaksa dimuat lebih dulu, dipakai oleh RapidOCR)
+
 import pandas as pd
 import streamlit as st
 
@@ -24,13 +30,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from groq import Groq
+from openai import OpenAI
 
 # ---------------------------------------------------------------
 # KONFIGURASI
 # ---------------------------------------------------------------
-SPACE_URL   = "baidu/Unlimited-OCR"
-GROQ_MODEL  = "qwen/qwen3.8-27b"
+SPACE_URL     = "baidu/Unlimited-OCR"
+BASE_URL      = "https://atmorouter.dev/v1"       # gateway AtmoRouter (OpenAI-compatible)
+MODEL         = "ali/deepseek-v4.1-flash-1214"
 
 OCR_BACKEND = "rapid"           # "rapid" (lokal, default) atau "space" (HF ZeroGPU)
 MODE   = "gundam"               # hanya dipakai saat backend "space"
@@ -72,7 +79,7 @@ Kembalikan HANYA JSON (tanpa markdown, tanpa komentar)."""
 
 
 # ---------------------------------------------------------------
-# Helpers (OCR + Groq)
+# Helpers (OCR + LLM)
 # ---------------------------------------------------------------
 
 def _load_local_secrets_file() -> dict:
@@ -166,12 +173,12 @@ def get_ocr_client():
 
 
 @st.cache_resource(show_spinner=False)
-def get_groq_client():
-    key = _secret("GROQ_API_KEY")
+def get_llm_client():
+    key = _secret("ATMOROUTER_API_KEY")
     if not key:
-        st.error("GROQ_API_KEY tidak ditemukan. Tambahkan di Secrets Streamlit Cloud (atau set env var lokal).")
+        st.error("ATMOROUTER_API_KEY tidak ditemukan. Tambahkan di Secrets Streamlit Cloud (atau set env var lokal).")
         st.stop()
-    return Groq(api_key=key)
+    return OpenAI(api_key=key, base_url=BASE_URL)
 
 
 def _rapid_to_text(ocr, image_bytes: bytes) -> str:
@@ -244,21 +251,22 @@ def _parse_json(text: str) -> dict:
         return {}
 
 
-def extract_contact(groq: Groq, ocr_text: str) -> dict:
-    # Batasi teks input agar output JSON tetap di bawah limit token gratis (OTPM 1000)
+def extract_contact(client: OpenAI, ocr_text: str) -> dict:
+    # Batasi teks input agar output JSON tetap di bawah limit token
     ocr_text = (ocr_text or "").strip()
     if len(ocr_text) > 3000:
         ocr_text = ocr_text[:3000]
 
-    resp = groq.chat.completions.create(
-        model=GROQ_MODEL,
+    # DeepSeek tidak menerima argumen `response_format={"type": "json_object"}`.
+    # Cukup minta JSON lewat prompt (SYSTEM_PROMPT + USER_PROMPT_TMPL sudah menginstruksikannya).
+    resp = client.chat.completions.create(
+        model=MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
         ],
         temperature=0.0,
         max_tokens=900,
-        response_format={"type": "json_object"},
     )
     return _parse_json(resp.choices[0].message.content or "")
 
@@ -326,22 +334,22 @@ with st.sidebar:
     if backend == "space":
         mode = st.selectbox("Mode OCR", ["gundam", "base"], index=0)
 
-    st.write(f"**Model Groq**: `{GROQ_MODEL}`")
+    st.write(f"**Model**: `{MODEL}`")
 
     with st.expander("Prasyarat (Secrets)"):
         st.markdown(
-            "- `GROQ_API_KEY` → wajib (ekstraksi kontak).\n"
+            "- `ATMOROUTER_API_KEY` → wajib (ekstraksi kontak).\n"
             "- `HF_TOKEN` → hanya jika backend = HF Space.\n\n"
             "Di **Streamlit Cloud** → Settings → Secrets:\n"
             "```toml\n"
-            "GROQ_API_KEY = \"gsk_...\"\n"
+            "ATMOROUTER_API_KEY = \"sk-...\"\n"
             "HF_TOKEN = \"hf_...\"\n"
             "```\n\n"
             "Untuk jalan **lokal**, isi file `.streamlit/secrets.toml`."
         )
 
     st.divider()
-    st.markdown("**Alur**: upload → OCR → Groq → CSV")
+    st.markdown("**Alur**: upload → OCR → LLM → CSV")
 
 # Global override
 globals()["MODE"] = mode
@@ -374,7 +382,7 @@ if files_to_process:
     st.info(f"{len(files_to_process)} file siap diproses. Klik tombol di bawah untuk mulai.")
 
 if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process):
-    groq = get_groq_client()
+    client = get_llm_client()
     new_rows = []
     progress = st.progress(0.0)
     status = st.empty()
@@ -395,9 +403,9 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process)
 
         status.write(f"**[{i+1}/{total}]** Ekstrak kontak: {name} ...")
         try:
-            data = extract_contact(groq, ocr_text)
+            data = extract_contact(client, ocr_text)
         except Exception as e:
-            st.error(f"Ekstrak Groq gagal untuk {name}: {e}")
+            st.error(f"Ekstrak kontak gagal untuk {name}: {e}")
             data = {}
 
         row = {
