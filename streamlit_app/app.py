@@ -176,7 +176,17 @@ def get_ocr_client():
 def get_llm_client():
     key = _secret("ATMOROUTER_API_KEY")
     if not key:
-        st.error("ATMOROUTER_API_KEY tidak ditemukan. Tambahkan di Secrets Streamlit Cloud (atau set env var lokal).")
+        # Diagnostik aman: tampilkan hanya NAMA secret yang terbaca,
+        # TIDAK PERNAH nilainya. Membantu deteksi typo pada nama key.
+        try:
+            names = sorted(str(k) for k in st.secrets.keys())
+        except Exception:
+            names = []
+        st.error(
+            "ATMOROUTER_API_KEY tidak ditemukan. Tambahkan di Secrets Streamlit Cloud "
+            "(atau set env var lokal).\n\n"
+            f"Secret yang terbaca saat ini: {names if names else '(tidak ada / gagal parse)'}"
+        )
         st.stop()
     return OpenAI(api_key=key, base_url=BASE_URL)
 
