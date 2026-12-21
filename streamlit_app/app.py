@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from openai import OpenAI
+from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 
 # ---------------------------------------------------------------
 # KONFIGURASI
@@ -42,6 +42,10 @@ MODEL         = "ali/deepseek-v4.1-flash-1214"
 OCR_BACKEND = "rapid"           # "rapid" (lokal, default) atau "space" (HF ZeroGPU)
 MODE   = "gundam"               # hanya dipakai saat backend "space"
 PROMPT = "document parsing."    # hanya dipakai saat backend "space"
+
+# Retry LLM saat provider rate-limited / busy (429 capacity_saturated dll.)
+LLM_MAX_RETRIES = 5
+LLM_BASE_DELAY  = 15   # detik, dikali attempt (1,2,3,...) = 15s, 30s, 45s, ...
 
 HEADERS = ["sumber", "perusahaan", "pic", "Job title", "email", "telpon kantor", "no wa"]
 
@@ -378,6 +382,18 @@ def _parse_json(text: str) -> dict:
         return {}
 
 
+def _retry_after_seconds(err) -> int:
+    """Ambil `retry_after_seconds` dari body error AtmoRouter/OpenAI kalau ada."""
+    try:
+        resp = getattr(err, "response", None)
+        if resp is not None:
+            data = resp.json()
+            return int(data.get("error", {}).get("retry_after_seconds", 0))
+    except Exception:
+        pass
+    return 0
+
+
 def extract_contact(client: OpenAI, ocr_text: str) -> dict:
     # Batasi teks input agar output JSON tetap di bawah limit token
     ocr_text = (ocr_text or "").strip()
@@ -386,16 +402,30 @@ def extract_contact(client: OpenAI, ocr_text: str) -> dict:
 
     # DeepSeek tidak menerima argumen `response_format={"type": "json_object"}`.
     # Cukup minta JSON lewat prompt (SYSTEM_PROMPT + USER_PROMPT_TMPL sudah menginstruksikannya).
-    resp = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
-        ],
-        temperature=0.0,
-        max_tokens=900,
-    )
-    return _parse_json(resp.choices[0].message.content or "")
+    last_err = None
+    for attempt in range(LLM_MAX_RETRIES):
+        try:
+            resp = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
+                ],
+                temperature=0.0,
+                max_tokens=900,
+            )
+            return _parse_json(resp.choices[0].message.content or "")
+        except RateLimitError as e:
+            last_err = e
+            delay = _retry_after_seconds(e) or (LLM_BASE_DELAY * (attempt + 1))
+            if attempt < LLM_MAX_RETRIES - 1:
+                time.sleep(delay)
+        except (APIConnectionError, APITimeoutError, InternalServerError) as e:
+            last_err = e
+            if attempt < LLM_MAX_RETRIES - 1:
+                time.sleep(LLM_BASE_DELAY)
+
+    raise last_err
 
 
 def _coerce_str(value) -> str:
