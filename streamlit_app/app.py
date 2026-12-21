@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from openai import OpenAI
+from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError
 
 # ---------------------------------------------------------------
 # KONFIGURASI
@@ -43,7 +43,16 @@ OCR_BACKEND = "rapid"           # "rapid" (lokal, default) atau "space" (HF Zero
 MODE   = "gundam"               # hanya dipakai saat backend "space"
 PROMPT = "document parsing."    # hanya dipakai saat backend "space"
 
+# Retry LLM saat provider rate-limited / busy (429 capacity_saturated dll.)
+LLM_MAX_RETRIES = 5
+LLM_BASE_DELAY  = 15   # detik, dikali attempt (1,2,3,...) = 15s, 30s, 45s, ...
+
 HEADERS = ["sumber", "perusahaan", "pic", "Job title", "email", "telpon kantor", "no wa"]
+
+# Google Sheets tujuan (append otomatis / manual)
+SHEET_KEY = "1_VfeWVCVYmCcnuj4EEsTxvmSYGhdZ_10tBuUBOZ3NRs"   # ID dari URL spreadsheet
+SHEET_TAB = 0   # 0 = tab pertama (gid=0)
+auto_sync = False   # di-override oleh toggle di sidebar
 
 SYSTEM_PROMPT = """Kamu adalah asisten ekstraksi data kontak bisnis yang sangat teliti.
 Kamu menerima teks hasil OCR dari sebuah kartu nama, signature email, atau profil perusahaan.
@@ -191,6 +200,118 @@ def get_llm_client():
     return OpenAI(api_key=key, base_url=BASE_URL)
 
 
+# ---------------------------------------------------------------
+# Google Sheets (gspread + Service Account)
+# ---------------------------------------------------------------
+
+def _normalize_service_account(cfg: dict) -> dict:
+    """Pastikan private_key pakai newline asli (bukan literal \\n)."""
+    cfg = dict(cfg or {})
+    pk = cfg.get("private_key", "")
+    if isinstance(pk, str) and "\\n" in pk:
+        cfg["private_key"] = pk.replace("\\n", "\n")
+    return cfg
+
+
+def _load_service_account() -> dict:
+    """Ambil kredensial service account dari beberapa sumber."""
+    # 1) Streamlit Cloud: section [gcp_service_account]
+    try:
+        raw = st.secrets.get("gcp_service_account")
+        if raw:
+            cfg = dict(raw)  # support dict, Mapping, tomlkit Table, dll.
+            if cfg.get("client_email"):
+                return _normalize_service_account(cfg)
+    except Exception:
+        pass
+
+    # 2) Secret string berisi JSON utuh
+    for name in ("GCP_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+        val = _secret(name)
+        if val:
+            import json
+            try:
+                return json.loads(val)
+            except Exception:
+                pass
+
+    # 3) File lokal: credentials/credentials.json (atau service_account.json)
+    import json
+    for path in (
+        os.path.join(ROOT, "credentials", "credentials.json"),
+        os.path.join(ROOT, ".streamlit", "service_account.json"),
+        os.path.join(ROOT, "service_account.json"),
+    ):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return {}
+
+
+@st.cache_resource(show_spinner=False)
+def get_gsheet_client():
+    import gspread
+    cfg = _load_service_account()
+    if not cfg.get("client_email"):
+        try:
+            names = sorted(str(k) for k in st.secrets.keys())
+        except Exception:
+            names = []
+        raise RuntimeError(
+            "Kredensial Google Sheets tidak ditemukan.\n\n"
+            f"Secret yang terbaca saat ini: {names if names else '(tidak ada / kosong)'}\n\n"
+            "Untuk **Streamlit Cloud**, tambahkan section `[gcp_service_account]` di "
+            "**Settings → Secrets**, lalu **Reboot/Rerun app** (ganti secret tidak selalu "
+            "otomatis restart).\n"
+            "```toml\n"
+            "[gcp_service_account]\n"
+            'type = "service_account"\n'
+            'project_id = "..."\n'
+            'private_key = """..."""\n'
+            'client_email = "..."\n'
+            'client_id = "..."\n'
+            'token_uri = "https://oauth2.googleapis.com/token"\n'
+            "```\n\n"
+            "Untuk **lokal**, simpan file `service_account.json` di root project."
+        )
+    return gspread.service_account_from_dict(cfg)
+
+
+def push_rows_to_sheets(rows: list[dict]) -> int:
+    """Append baris baru ke Google Sheets (hindari duplikat berdasarkan 'sumber').
+    Mengembalikan jumlah baris yang berhasil ditambahkan."""
+    if not rows:
+        return 0
+
+    client = get_gsheet_client()
+    sh = client.open_by_key(SHEET_KEY)
+    ws = sh.get_worksheet(SHEET_TAB)
+
+    existing = ws.get_all_values()
+    existing_sumber = set()
+    header_present = False
+    if existing and existing[0] and "sumber" in existing[0]:
+        idx = existing[0].index("sumber")
+        header_present = True
+        for r in existing[1:]:
+            if idx < len(r) and r[idx].strip():
+                existing_sumber.add(r[idx].strip())
+
+    new_rows = [r for r in rows if str(r.get("sumber", "")).strip() not in existing_sumber]
+    if not new_rows:
+        return 0
+
+    if not header_present:
+        ws.append_row(HEADERS)
+
+    values = [[str(r.get(h, "")) for h in HEADERS] for r in new_rows]
+    ws.append_rows(values, value_input_option="RAW")
+    return len(new_rows)
+
+
 def _rapid_to_text(ocr, image_bytes: bytes) -> str:
     """OCR gambar memakai RapidOCR, gabungkan jadi teks (urutan atas-bawah)."""
     import cv2
@@ -261,6 +382,18 @@ def _parse_json(text: str) -> dict:
         return {}
 
 
+def _retry_after_seconds(err) -> int:
+    """Ambil `retry_after_seconds` dari body error AtmoRouter/OpenAI kalau ada."""
+    try:
+        resp = getattr(err, "response", None)
+        if resp is not None:
+            data = resp.json()
+            return int(data.get("error", {}).get("retry_after_seconds", 0))
+    except Exception:
+        pass
+    return 0
+
+
 def extract_contact(client: OpenAI, ocr_text: str) -> dict:
     # Batasi teks input agar output JSON tetap di bawah limit token
     ocr_text = (ocr_text or "").strip()
@@ -269,20 +402,48 @@ def extract_contact(client: OpenAI, ocr_text: str) -> dict:
 
     # DeepSeek tidak menerima argumen `response_format={"type": "json_object"}`.
     # Cukup minta JSON lewat prompt (SYSTEM_PROMPT + USER_PROMPT_TMPL sudah menginstruksikannya).
-    resp = client.chat.completions.create(
-        model=MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
-        ],
-        temperature=0.0,
-        max_tokens=900,
-    )
-    return _parse_json(resp.choices[0].message.content or "")
+    last_err = None
+    for attempt in range(LLM_MAX_RETRIES):
+        try:
+            resp = client.chat.completions.create(
+                model=MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": USER_PROMPT_TMPL.format(text=ocr_text)},
+                ],
+                temperature=0.0,
+                max_tokens=900,
+            )
+            return _parse_json(resp.choices[0].message.content or "")
+        except RateLimitError as e:
+            last_err = e
+            delay = _retry_after_seconds(e) or (LLM_BASE_DELAY * (attempt + 1))
+            if attempt < LLM_MAX_RETRIES - 1:
+                time.sleep(delay)
+        except (APIConnectionError, APITimeoutError, InternalServerError) as e:
+            last_err = e
+            if attempt < LLM_MAX_RETRIES - 1:
+                time.sleep(LLM_BASE_DELAY)
+
+    raise last_err
+
+
+def _coerce_str(value) -> str:
+    """Normalisasi nilai jadi string; None/NaN jadi ''."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and pd.isna(value):
+        return ""
+    return str(value)
+
+
+def _rows_to_records(rows: list[dict]) -> list[dict]:
+    """Normalisasi semua nilai jadi string (hindari campur tipe float/str)."""
+    return [{h: _coerce_str(r.get(h)) for h in HEADERS} for r in rows]
 
 
 def to_csv_bytes(rows: list[dict]) -> bytes:
-    df = pd.DataFrame(rows, columns=HEADERS)
+    df = pd.DataFrame(_rows_to_records(rows), columns=HEADERS)
     buf = io.BytesIO()
     df.to_csv(buf, index=False, encoding="utf-8-sig")
     return buf.getvalue()
@@ -300,17 +461,17 @@ def load_saved_rows() -> list[dict]:
     if not os.path.exists(DATA_FILE):
         return []
     try:
-        df = pd.read_csv(DATA_FILE, encoding="utf-8-sig")
+        df = pd.read_csv(DATA_FILE, encoding="utf-8-sig", dtype=str)
         # pastikan kolom sesuai HEADERS
         df = df.reindex(columns=HEADERS)
-        return df.fillna("").to_dict(orient="records")
+        return _rows_to_records(df.fillna("").to_dict(orient="records"))
     except Exception:
         return []
 
 
 def save_rows(rows: list[dict]) -> None:
     """Tulis rows ke saved_data.csv."""
-    df = pd.DataFrame(rows, columns=HEADERS)
+    df = pd.DataFrame(_rows_to_records(rows), columns=HEADERS)
     df.to_csv(DATA_FILE, index=False, encoding="utf-8-sig")
 
 
@@ -359,7 +520,12 @@ with st.sidebar:
         )
 
     st.divider()
-    st.markdown("**Alur**: upload → OCR → LLM → CSV")
+    auto_sync = st.toggle(
+        "Auto-kirim ke Google Sheets",
+        value=False,
+        help="Setelah proses, baris baru otomatis ditambahkan (append) ke spreadsheet.",
+    )
+    st.markdown("**Alur**: upload → OCR → LLM → CSV → Sheets")
 
 # Global override
 globals()["MODE"] = mode
@@ -439,6 +605,25 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process)
     st.session_state["rows"] = merged
     st.success(f"Tersimpan {len(new_rows)} baris baru (total {len(merged)} baris).")
 
+    if auto_sync:
+        try:
+            added = push_rows_to_sheets(new_rows)
+            skipped = len(new_rows) - added
+            if added:
+                st.success(
+                    f"Google Sheets: {added} baris baru ditambahkan"
+                    + (f", {skipped} dilewati (sudah ada di sheet)." if skipped else ".")
+                )
+            elif new_rows:
+                st.info(
+                    "Google Sheets: tidak ada baris baru yang ditambahkan — "
+                    f"{len(new_rows)} baris hasil proses sudah ada di spreadsheet (duplikat)."
+                )
+            else:
+                st.info("Google Sheets: tidak ada baris baru untuk dikirim.")
+        except Exception as e:
+            st.error(f"Gagal kirim ke Google Sheets: {e}")
+
 # Tampilkan hasil: prioritaskan session, kalau tidak ada ambil dari file tersimpan
 rows = st.session_state.get("rows")
 if not rows:
@@ -446,7 +631,7 @@ if not rows:
 
 if rows:
     st.subheader("📋 Hasil Ekstraksi")
-    st.dataframe(pd.DataFrame(rows, columns=HEADERS), use_container_width=True)
+    st.dataframe(pd.DataFrame(_rows_to_records(rows), columns=HEADERS), width="stretch")
 
     csv_bytes = to_csv_bytes(rows)
     st.download_button(
@@ -455,6 +640,22 @@ if rows:
         file_name="final data.csv",
         mime="text/csv",
     )
+
+    if st.button("⬆️ Kirim ke Google Sheets (append)"):
+        try:
+            added = push_rows_to_sheets(rows)
+            skipped = len(rows) - added
+            if added:
+                st.success(
+                    f"Berhasil menambahkan {added} baris ke Google Sheets"
+                    + (f", {skipped} dilewati (sudah ada di sheet)." if skipped else ".")
+                )
+            else:
+                st.info(
+                    f"Tidak ada baris baru — {len(rows)} baris sudah ada di spreadsheet (duplikat)."
+                )
+        except Exception as e:
+            st.error(f"Gagal kirim ke Google Sheets: {e}")
 
     if st.button("🗑️ Hapus semua data tersimpan"):
         try:
@@ -467,9 +668,9 @@ if rows:
     # Editor manual sederhana
     with st.expander("✏️ Edit hasil sebelum download"):
         edited = st.data_editor(
-            pd.DataFrame(rows, columns=HEADERS),
+            pd.DataFrame(_rows_to_records(rows), columns=HEADERS),
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             key="editor",
         )
         if st.button("Gunakan hasil edit untuk download"):

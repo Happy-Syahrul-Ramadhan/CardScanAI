@@ -1,6 +1,8 @@
 # Jangan upload kredensial ke GitHub
 .streamlit/secrets.toml
 .env
+credentials/
+service_account.json
 
 # Folder data lokal
 input/

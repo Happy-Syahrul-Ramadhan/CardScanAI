@@ -17,6 +17,7 @@ Aplikasi web (Streamlit) untuk **upload gambar kartu nama → OCR → ekstrak da
 - 🤖 Klasifikasi data kontak otomatis dengan LLM (memahami konteks posisi acak hasil OCR)
 - ✏️ Edit hasil langsung di tabel sebelum export
 - ⬇️ Download hasil sebagai **CSV** (UTF-8, siap dibuka di Excel)
+- 📊 Kirim langsung ke **Google Sheets** (append otomatis, anti-duplikat berdasarkan kolom `sumber`)
 
 ## Kolom Hasil
 
@@ -88,6 +89,21 @@ HF_TOKEN = "hf_xxxx"
 5. Save & restart. Selesai.
 
 > ⚠️ Jangan commit kredensial ke repository. Gunakan fitur **Secrets** di Streamlit Cloud.
+
+## Kirim ke Google Sheets
+
+Aplikasi bisa langsung menulis hasil ke spreadsheet (mode **append**, hindari duplikat berdasarkan `sumber`).
+
+1. Buat **service account** di [Google Cloud Console](https://console.cloud.google.com) → *IAM & Admin → Service Accounts → Create Service Account*.
+2. Aktifkan **Google Sheets API** di project yang sama, lalu generate key (JSON) dan unduh.
+3. Buka spreadsheet tujuan → **Share** → tempel email `client_email` dari JSON tadi sebagai *Editor*.
+4. Berikan kredensial ke aplikasi, salah satu dari:
+   - **Lokal**: simpan file JSON ke `service_account.json` di root project, **atau**
+   - **Streamlit Cloud**: tambahkan section `[gcp_service_account]` di Secrets (lihat contoh di `.streamlit/secrets.toml`).
+
+Spreadsheet tujuan dikonfigurasi lewat `SHEET_KEY` dan `SHEET_TAB` di `app.py` (default: tab pertama / `gid=0`).
+
+Aktifkan toggle **"Auto-kirim ke Google Sheets"** di sidebar agar setiap proses otomatis menulis ke spreadsheet, atau pakai tombol **"Kirim ke Google Sheets (append)"** untuk kirim manual.
 
 ## Catatan
 
