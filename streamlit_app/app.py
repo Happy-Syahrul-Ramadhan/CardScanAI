@@ -45,6 +45,11 @@ PROMPT = "document parsing."    # hanya dipakai saat backend "space"
 
 HEADERS = ["sumber", "perusahaan", "pic", "Job title", "email", "telpon kantor", "no wa"]
 
+# Google Sheets tujuan (append otomatis / manual)
+SHEET_KEY = "1_VfeWVCVYmCcnuj4EEsTxvmSYGhdZ_10tBuUBOZ3NRs"   # ID dari URL spreadsheet
+SHEET_TAB = 0   # 0 = tab pertama (gid=0)
+auto_sync = False   # di-override oleh toggle di sidebar
+
 SYSTEM_PROMPT = """Kamu adalah asisten ekstraksi data kontak bisnis yang sangat teliti.
 Kamu menerima teks hasil OCR dari sebuah kartu nama, signature email, atau profil perusahaan.
 Tugasmu adalah mengelompokkan informasi ke dalam field JSON berikut:
@@ -189,6 +194,109 @@ def get_llm_client():
         )
         st.stop()
     return OpenAI(api_key=key, base_url=BASE_URL)
+
+
+# ---------------------------------------------------------------
+# Google Sheets (gspread + Service Account)
+# ---------------------------------------------------------------
+
+def _normalize_service_account(cfg: dict) -> dict:
+    """Pastikan private_key pakai newline asli (bukan literal \\n)."""
+    cfg = dict(cfg or {})
+    pk = cfg.get("private_key", "")
+    if isinstance(pk, str) and "\\n" in pk:
+        cfg["private_key"] = pk.replace("\\n", "\n")
+    return cfg
+
+
+def _load_service_account() -> dict:
+    """Ambil kredensial service account dari beberapa sumber."""
+    # 1) Streamlit Cloud: section [gcp_service_account]
+    try:
+        cfg = st.secrets.get("gcp_service_account")
+        if isinstance(cfg, dict) and cfg.get("client_email"):
+            return _normalize_service_account(cfg)
+    except Exception:
+        pass
+
+    # 2) Secret string berisi JSON utuh
+    for name in ("GCP_SERVICE_ACCOUNT_JSON", "GOOGLE_SERVICE_ACCOUNT_JSON"):
+        val = _secret(name)
+        if val:
+            import json
+            try:
+                return json.loads(val)
+            except Exception:
+                pass
+
+    # 3) File lokal: credentials/credentials.json (atau service_account.json)
+    import json
+    for path in (
+        os.path.join(ROOT, "credentials", "credentials.json"),
+        os.path.join(ROOT, ".streamlit", "service_account.json"),
+        os.path.join(ROOT, "service_account.json"),
+    ):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return {}
+
+
+@st.cache_resource(show_spinner=False)
+def get_gsheet_client():
+    import gspread
+    cfg = _load_service_account()
+    if not cfg.get("client_email"):
+        raise RuntimeError(
+            "Kredensial Google Sheets tidak ditemukan.\n\n"
+            "Untuk **Streamlit Cloud**, tambahkan section di Secrets:\n"
+            "```toml\n"
+            "[gcp_service_account]\n"
+            'type = "service_account"\n'
+            'project_id = "..."\n'
+            'private_key = "..."\n'
+            'client_email = "..."\n'
+            'client_id = "..."\n'
+            'token_uri = "https://oauth2.googleapis.com/token"\n'
+            "```\n\n"
+            "Untuk **lokal**, simpan file `service_account.json` di root project."
+        )
+    return gspread.service_account_from_dict(cfg)
+
+
+def push_rows_to_sheets(rows: list[dict]) -> int:
+    """Append baris baru ke Google Sheets (hindari duplikat berdasarkan 'sumber').
+    Mengembalikan jumlah baris yang berhasil ditambahkan."""
+    if not rows:
+        return 0
+
+    client = get_gsheet_client()
+    sh = client.open_by_key(SHEET_KEY)
+    ws = sh.get_worksheet(SHEET_TAB)
+
+    existing = ws.get_all_values()
+    existing_sumber = set()
+    header_present = False
+    if existing and existing[0] and "sumber" in existing[0]:
+        idx = existing[0].index("sumber")
+        header_present = True
+        for r in existing[1:]:
+            if idx < len(r) and r[idx].strip():
+                existing_sumber.add(r[idx].strip())
+
+    new_rows = [r for r in rows if str(r.get("sumber", "")).strip() not in existing_sumber]
+    if not new_rows:
+        return 0
+
+    if not header_present:
+        ws.append_row(HEADERS)
+
+    values = [[str(r.get(h, "")) for h in HEADERS] for r in new_rows]
+    ws.append_rows(values, value_input_option="RAW")
+    return len(new_rows)
 
 
 def _rapid_to_text(ocr, image_bytes: bytes) -> str:
@@ -359,7 +467,12 @@ with st.sidebar:
         )
 
     st.divider()
-    st.markdown("**Alur**: upload → OCR → LLM → CSV")
+    auto_sync = st.toggle(
+        "Auto-kirim ke Google Sheets",
+        value=False,
+        help="Setelah proses, baris baru otomatis ditambahkan (append) ke spreadsheet.",
+    )
+    st.markdown("**Alur**: upload → OCR → LLM → CSV → Sheets")
 
 # Global override
 globals()["MODE"] = mode
@@ -439,6 +552,13 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process)
     st.session_state["rows"] = merged
     st.success(f"Tersimpan {len(new_rows)} baris baru (total {len(merged)} baris).")
 
+    if auto_sync:
+        try:
+            added = push_rows_to_sheets(new_rows)
+            st.success(f"Google Sheets: {added} baris baru ditambahkan.")
+        except Exception as e:
+            st.error(f"Gagal kirim ke Google Sheets: {e}")
+
 # Tampilkan hasil: prioritaskan session, kalau tidak ada ambil dari file tersimpan
 rows = st.session_state.get("rows")
 if not rows:
@@ -455,6 +575,16 @@ if rows:
         file_name="final data.csv",
         mime="text/csv",
     )
+
+    if st.button("⬆️ Kirim ke Google Sheets (append)"):
+        try:
+            added = push_rows_to_sheets(rows)
+            if added:
+                st.success(f"Berhasil menambahkan {added} baris ke Google Sheets.")
+            else:
+                st.info("Tidak ada baris baru (semua sudah ada di spreadsheet).")
+        except Exception as e:
+            st.error(f"Gagal kirim ke Google Sheets: {e}")
 
     if st.button("🗑️ Hapus semua data tersimpan"):
         try:
