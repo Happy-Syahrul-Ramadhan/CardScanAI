@@ -389,8 +389,22 @@ def extract_contact(client: OpenAI, ocr_text: str) -> dict:
     return _parse_json(resp.choices[0].message.content or "")
 
 
+def _coerce_str(value) -> str:
+    """Normalisasi nilai jadi string; None/NaN jadi ''."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and pd.isna(value):
+        return ""
+    return str(value)
+
+
+def _rows_to_records(rows: list[dict]) -> list[dict]:
+    """Normalisasi semua nilai jadi string (hindari campur tipe float/str)."""
+    return [{h: _coerce_str(r.get(h)) for h in HEADERS} for r in rows]
+
+
 def to_csv_bytes(rows: list[dict]) -> bytes:
-    df = pd.DataFrame(rows, columns=HEADERS)
+    df = pd.DataFrame(_rows_to_records(rows), columns=HEADERS)
     buf = io.BytesIO()
     df.to_csv(buf, index=False, encoding="utf-8-sig")
     return buf.getvalue()
@@ -408,17 +422,17 @@ def load_saved_rows() -> list[dict]:
     if not os.path.exists(DATA_FILE):
         return []
     try:
-        df = pd.read_csv(DATA_FILE, encoding="utf-8-sig")
+        df = pd.read_csv(DATA_FILE, encoding="utf-8-sig", dtype=str)
         # pastikan kolom sesuai HEADERS
         df = df.reindex(columns=HEADERS)
-        return df.fillna("").to_dict(orient="records")
+        return _rows_to_records(df.fillna("").to_dict(orient="records"))
     except Exception:
         return []
 
 
 def save_rows(rows: list[dict]) -> None:
     """Tulis rows ke saved_data.csv."""
-    df = pd.DataFrame(rows, columns=HEADERS)
+    df = pd.DataFrame(_rows_to_records(rows), columns=HEADERS)
     df.to_csv(DATA_FILE, index=False, encoding="utf-8-sig")
 
 
@@ -566,7 +580,7 @@ if not rows:
 
 if rows:
     st.subheader("📋 Hasil Ekstraksi")
-    st.dataframe(pd.DataFrame(rows, columns=HEADERS), use_container_width=True)
+    st.dataframe(pd.DataFrame(_rows_to_records(rows), columns=HEADERS), width="stretch")
 
     csv_bytes = to_csv_bytes(rows)
     st.download_button(
@@ -597,9 +611,9 @@ if rows:
     # Editor manual sederhana
     with st.expander("✏️ Edit hasil sebelum download"):
         edited = st.data_editor(
-            pd.DataFrame(rows, columns=HEADERS),
+            pd.DataFrame(_rows_to_records(rows), columns=HEADERS),
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             key="editor",
         )
         if st.button("Gunakan hasil edit untuk download"):
