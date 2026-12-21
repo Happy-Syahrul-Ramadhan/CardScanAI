@@ -213,9 +213,11 @@ def _load_service_account() -> dict:
     """Ambil kredensial service account dari beberapa sumber."""
     # 1) Streamlit Cloud: section [gcp_service_account]
     try:
-        cfg = st.secrets.get("gcp_service_account")
-        if isinstance(cfg, dict) and cfg.get("client_email"):
-            return _normalize_service_account(cfg)
+        raw = st.secrets.get("gcp_service_account")
+        if raw:
+            cfg = dict(raw)  # support dict, Mapping, tomlkit Table, dll.
+            if cfg.get("client_email"):
+                return _normalize_service_account(cfg)
     except Exception:
         pass
 
@@ -250,14 +252,21 @@ def get_gsheet_client():
     import gspread
     cfg = _load_service_account()
     if not cfg.get("client_email"):
+        try:
+            names = sorted(str(k) for k in st.secrets.keys())
+        except Exception:
+            names = []
         raise RuntimeError(
             "Kredensial Google Sheets tidak ditemukan.\n\n"
-            "Untuk **Streamlit Cloud**, tambahkan section di Secrets:\n"
+            f"Secret yang terbaca saat ini: {names if names else '(tidak ada / kosong)'}\n\n"
+            "Untuk **Streamlit Cloud**, tambahkan section `[gcp_service_account]` di "
+            "**Settings → Secrets**, lalu **Reboot/Rerun app** (ganti secret tidak selalu "
+            "otomatis restart).\n"
             "```toml\n"
             "[gcp_service_account]\n"
             'type = "service_account"\n'
             'project_id = "..."\n'
-            'private_key = "..."\n'
+            'private_key = """..."""\n'
             'client_email = "..."\n'
             'client_id = "..."\n'
             'token_uri = "https://oauth2.googleapis.com/token"\n'
