@@ -414,7 +414,14 @@ def extract_contact(client: OpenAI, ocr_text: str) -> dict:
                 temperature=0.0,
                 max_tokens=900,
             )
-            return _parse_json(resp.choices[0].message.content or "")
+            raw = resp.choices[0].message.content or ""
+            data = _parse_json(raw)
+            if data and not _data_is_empty(data):
+                return data
+            # JSON kosong/tidak valid: coba lagi (model kadang butuh percobaan kedua)
+            last_err = ValueError("Hasil ekstraksi kosong/tidak valid: " + raw[:200])
+            if attempt < LLM_MAX_RETRIES - 1:
+                time.sleep(LLM_BASE_DELAY)
         except RateLimitError as e:
             last_err = e
             delay = _retry_after_seconds(e) or (LLM_BASE_DELAY * (attempt + 1))
@@ -426,6 +433,22 @@ def extract_contact(client: OpenAI, ocr_text: str) -> dict:
                 time.sleep(LLM_BASE_DELAY)
 
     raise last_err
+
+
+def _data_is_empty(data: dict) -> bool:
+    """True jika tidak ada satu pun field kontak yang terisi (hasil ekstraksi kosong)."""
+    for k in ("perusahaan", "pic", "job_title", "email", "telpon_kantor", "no_wa"):
+        if str(data.get(k, "")).strip():
+            return False
+    return True
+
+
+def _row_is_empty(row: dict) -> bool:
+    """True jika baris final tidak punya satu pun data kontak (semua kolom kecuali sumber kosong)."""
+    for h in ("perusahaan", "pic", "Job title", "email", "telpon kantor", "no wa"):
+        if str(row.get(h, "")).strip():
+            return False
+    return True
 
 
 def _coerce_str(value) -> str:
@@ -593,6 +616,10 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process)
             "telpon kantor": str(data.get("telpon_kantor", "")).strip(),
             "no wa": str(data.get("no_wa", "")).strip(),
         }
+        if _row_is_empty(row):
+            st.warning(f"⚠️ {name}: tidak ada data kontak yang berhasil diekstrak (dilewati).")
+            progress.progress((i + 1) / total)
+            continue
         new_rows.append(row)
         progress.progress((i + 1) / total)
 
@@ -603,7 +630,10 @@ if st.button("🚀 Proses Semua", type="primary", disabled=not files_to_process)
     merged = merge_rows(saved_rows, new_rows)
     save_rows(merged)
     st.session_state["rows"] = merged
-    st.success(f"Tersimpan {len(new_rows)} baris baru (total {len(merged)} baris).")
+    if new_rows:
+        st.success(f"Tersimpan {len(new_rows)} baris baru (total {len(merged)} baris).")
+    else:
+        st.warning("Tidak ada baris dengan data kontak yang berhasil diekstrak.")
 
     if auto_sync:
         try:
