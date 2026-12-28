@@ -1,5 +1,6 @@
-<img width="1683" height="2715" alt="OCR Flow" src="https://github.com/user-attachments/assets/f9512a4f-fd83-4b87-92cc-e9616247f513" />
+<img width="1672" height="941" alt="CardScanAI_OCR_sensor" src="https://github.com/user-attachments/assets/67f9df59-a332-4a74-adce-047775a6d283" />
 
+<img width="1683" height="2715" alt="OCR Flow" src="https://github.com/user-attachments/assets/f9512a4f-fd83-4b87-92cc-e9616247f513" />
 
 # CardScanAI
 
