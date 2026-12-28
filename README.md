@@ -1,4 +1,4 @@
-<img width="1783" height="2915" alt="OCR Flow" src="https://github.com/user-attachments/assets/f9512a4f-fd83-4b87-92cc-e9616247f513" />
+<img width="1683" height="2715" alt="OCR Flow" src="https://github.com/user-attachments/assets/f9512a4f-fd83-4b87-92cc-e9616247f513" />
 
 
 # CardScanAI
